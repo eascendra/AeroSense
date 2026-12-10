@@ -1,8 +1,13 @@
+const API_BASE = String(window.AEROSENSE_API_BASE || "").replace(/\/$/, "");
+
 const state = {
   trips: [],
   activeTab: "viajes",
   selectedTripId: null,
   selectedFareCode: null,
+  selectedExportIds: new Set(),
+  authRequired: false,
+  authenticated: true,
   chart: null,
 };
 
@@ -32,16 +37,53 @@ function formatTime(iso) {
   });
 }
 
+function writesLocked() {
+  return state.authRequired && !state.authenticated;
+}
+
+function guardWrite() {
+  if (!writesLocked()) return false;
+  renderAuth();
+  showToast("Inicia sesión para crear viajes o consultar tarifas.");
+  const input = document.querySelector("#loginForm input[name='password']");
+  if (input) input.focus();
+  return true;
+}
+
+function renderAuth() {
+  const form = $("#loginForm");
+  const logout = $("#btnLogout");
+  if (form) form.classList.toggle("hidden", !(state.authRequired && !state.authenticated));
+  if (logout) logout.classList.toggle("hidden", !(state.authRequired && state.authenticated));
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
+  const res = await fetch(`${API_BASE}${path}`, {
     ...options,
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
+  if (res.status === 401) {
+    state.authenticated = false;
+    renderAuth();
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || "Error en la solicitud");
   }
   return res.json();
+}
+
+async function loadSession() {
+  try {
+    const data = await api("/api/auth/session");
+    state.authRequired = !!data.required;
+    state.authenticated = !!data.authenticated;
+  } catch {
+    state.authRequired = false;
+    state.authenticated = true;
+  }
+  renderAuth();
 }
 
 async function loadHealth() {
@@ -84,10 +126,26 @@ function renderFareCard(f, searchUrl) {
   `;
 }
 
+function updateExportBar() {
+  const count = state.selectedExportIds.size;
+  const label = $("#selectedCount");
+  if (label) label.textContent = count === 1 ? "1 seleccionado" : `${count} seleccionados`;
+  const all = $("#selectAllTrips");
+  if (!all) return;
+  const every = state.trips.length > 0 && state.trips.every((t) => state.selectedExportIds.has(t.id));
+  all.checked = every;
+  all.indeterminate = count > 0 && !every;
+}
+
 function renderTrips() {
+  const alive = new Set(state.trips.map((t) => t.id));
+  for (const id of [...state.selectedExportIds]) {
+    if (!alive.has(id)) state.selectedExportIds.delete(id);
+  }
   const container = $("#tripsList");
   if (!state.trips.length) {
     container.innerHTML = `<div class="card muted">No hay viajes configurados. Crea uno con "+ Nuevo viaje".</div>`;
+    updateExportBar();
     return;
   }
 
@@ -154,6 +212,9 @@ function renderTrips() {
           <div class="trip-header">
             <div>
               <div class="route-title">
+                <label class="inline-check trip-pick">
+                  <input type="checkbox" aria-label="Seleccionar ${t.origin} ${t.destination}" ${state.selectedExportIds.has(t.id) ? "checked" : ""} onchange="toggleExportSelection(${t.id}, this.checked)" />
+                </label>
                 <span>${t.origin} → ${t.destination}</span>
                 <span class="badge badge-avianca">${t.airline}</span>
                 <span class="badge ${t.active ? "badge-active" : "badge-paused"}">${t.active ? "Activo" : "Pausado"}</span>
@@ -172,6 +233,8 @@ function renderTrips() {
               <button class="btn btn-primary" onclick="scrapeNow(${t.id}, this)">Consultar ahora</button>
               <button class="btn btn-ghost" onclick="toggleTrip(${t.id}, ${!t.active})">${t.active ? "Pausar" : "Activar"}</button>
               <button class="btn btn-ghost" onclick="openForecastFor(${t.id})">Ver predicción</button>
+              <button class="btn btn-ghost" onclick="downloadTrip(${t.id}, 'csv', this)">CSV</button>
+              <button class="btn btn-ghost" onclick="downloadTrip(${t.id}, 'xlsx', this)">Excel</button>
               <button class="btn btn-ghost" onclick="deleteTrip(${t.id})">Eliminar</button>
             </div>
           </div>
@@ -181,9 +244,11 @@ function renderTrips() {
       `;
     })
     .join("");
+  updateExportBar();
 }
 
 window.scrapeNow = async (tripId, btn) => {
+  if (guardWrite()) return;
   const original = btn.textContent;
   btn.disabled = true;
   btn.textContent = "Consultando…";
@@ -192,7 +257,7 @@ window.scrapeNow = async (tripId, btn) => {
     if (res.status === "ok") {
       showToast(
         res.changed
-          ? `Cambio detectado: ${res.fares_count} tarifas guardadas en SQLite.`
+          ? `Cambio detectado: ${res.fares_count} tarifas guardadas.`
           : `Consulta OK (${res.fares_count} tarifas). Sin cambios respecto al último precio guardado.`
       );
     } else {
@@ -209,6 +274,7 @@ window.scrapeNow = async (tripId, btn) => {
 };
 
 window.toggleTrip = async (tripId, active) => {
+  if (guardWrite()) return;
   await api(`/api/trips/${tripId}`, {
     method: "PATCH",
     body: JSON.stringify({ active }),
@@ -217,7 +283,64 @@ window.toggleTrip = async (tripId, active) => {
   await loadTrips();
 };
 
+window.toggleExportSelection = (tripId, checked) => {
+  if (checked) state.selectedExportIds.add(tripId);
+  else state.selectedExportIds.delete(tripId);
+  updateExportBar();
+};
+
+window.downloadTrip = (tripId, format, btn) => downloadTrips([tripId], format, btn);
+
+async function downloadTrips(ids, format, btn) {
+  if (!ids.length) {
+    showToast("Selecciona al menos un viaje.");
+    return;
+  }
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Descargando…";
+  }
+  try {
+    const res = await fetch(`${API_BASE}/api/export?trip_ids=${ids.join(",")}&format=${encodeURIComponent(format)}`, {
+      credentials: "include",
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      const detail = typeof err.detail === "string" ? err.detail : "No se pudo descargar";
+      throw new Error(detail);
+    }
+    const blob = await res.blob();
+    const match = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
+    const filename = match
+      ? match[1]
+      : ids.length > 1
+        ? "AeroSense_viajes.zip"
+        : `AeroSense_viaje.${format === "xlsx" ? "xlsx" : "csv"}`;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(link.href);
+    showToast(
+      ids.length === 1
+        ? "Descarga lista. El archivo trae la configuración, las consultas y las tarifas de ese viaje."
+        : `Descarga lista: ${ids.length} archivos, uno por viaje.`
+    );
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
 window.deleteTrip = async (tripId) => {
+  if (guardWrite()) return;
   if (!confirm("¿Eliminar este viaje y su historial local?")) return;
   await api(`/api/trips/${tripId}`, { method: "DELETE" });
   showToast("Viaje eliminado.");
@@ -438,6 +561,7 @@ if (tripTypeSelect && returnDateInput) {
 
 $("#tripForm").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (guardWrite()) return;
   const fd = new FormData(e.target);
   const payload = {
     airline: fd.get("airline"),
@@ -475,7 +599,48 @@ $("#forecastFareSelect").addEventListener("change", (e) => {
 $("#forecastHorizonSelect").addEventListener("change", () => loadForecast());
 $("#btnRefreshForecast").addEventListener("click", () => loadForecast());
 
+$("#selectAllTrips").addEventListener("change", (event) => {
+  if (event.target.checked) state.trips.forEach((t) => state.selectedExportIds.add(t.id));
+  else state.trips.forEach((t) => state.selectedExportIds.delete(t.id));
+  renderTrips();
+});
+
+$("#btnExportCsv").addEventListener("click", (event) => {
+  downloadTrips([...state.selectedExportIds], "csv", event.currentTarget);
+});
+
+$("#btnExportXlsx").addEventListener("click", (event) => {
+  downloadTrips([...state.selectedExportIds], "xlsx", event.currentTarget);
+});
+
+$("#loginForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const password = new FormData(event.target).get("password");
+  try {
+    const data = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    });
+    state.authRequired = !!data.required;
+    state.authenticated = !!data.authenticated;
+    event.target.reset();
+    renderAuth();
+    showToast(data.required ? "Sesión iniciada." : "Este servidor no pide contraseña.");
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$("#btnLogout").addEventListener("click", async () => {
+  const data = await api("/api/auth/logout", { method: "POST" });
+  state.authRequired = !!data.required;
+  state.authenticated = !!data.authenticated;
+  renderAuth();
+  showToast("Sesión cerrada.");
+});
+
 async function init() {
+  await loadSession();
   await loadHealth();
   await loadTrips();
   setInterval(() => {

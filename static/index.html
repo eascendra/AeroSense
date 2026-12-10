@@ -24,15 +24,27 @@
       <span class="dot"></span>
       <span>Conectando…</span>
     </div>
+    <button type="button" class="btn btn-ghost hidden" id="btnLogout">Cerrar sesión</button>
   </header>
 
   <main class="container">
+    <form id="loginForm" class="card auth-card hidden">
+      <div>
+        <h3>Sesión del operador</h3>
+        <p class="muted">La contraseña hace falta para crear viajes, pausarlos, eliminarlos o consultar tarifas. Ver los datos y descargarlos sigue disponible.</p>
+      </div>
+      <div class="auth-row">
+        <input type="password" name="password" autocomplete="current-password" required placeholder="Contraseña" />
+        <button type="submit" class="btn btn-primary">Entrar</button>
+      </div>
+    </form>
+
     <!-- MÓDULO 1: VIAJES -->
     <section id="panel-viajes" class="panel active">
       <div class="section-header">
         <div>
           <h2>Módulo de Viajes</h2>
-          <p class="muted">Consulta tarifas reales vía <strong>SerpApi (Google Flights)</strong> 3 veces al día de forma equidistante (cada 8 horas = 90 req/mes), abre la página con tus parámetros y guarda en SQLite cada vez que el precio cambia.</p>
+          <p class="muted">Consulta tarifas reales vía <strong>SerpApi (Google Flights)</strong> 3 veces al día de forma equidistante (cada 8 horas = 90 req/mes), abre la página con tus parámetros y guarda cada vez que el precio cambia.</p>
         </div>
         <button class="btn btn-primary" id="btnToggleForm">+ Nuevo viaje</button>
       </div>
@@ -97,6 +109,19 @@
         </div>
       </form>
 
+      <div class="card export-bar" id="exportBar">
+        <label class="inline-check">
+          <input type="checkbox" id="selectAllTrips" />
+          Seleccionar todos
+        </label>
+        <span class="muted" id="selectedCount">0 seleccionados</span>
+        <div class="trip-actions">
+          <button type="button" class="btn btn-secondary" id="btnExportCsv">Descargar CSV</button>
+          <button type="button" class="btn btn-secondary" id="btnExportXlsx">Descargar Excel</button>
+        </div>
+        <p class="muted export-hint">Cada viaje seleccionado se descarga en su propio archivo, con la configuración, las consultas y todas las tarifas guardadas.</p>
+      </div>
+
       <div id="tripsList" class="trips-list"></div>
     </section>
 
@@ -146,6 +171,9 @@
 
   <div id="toast" class="toast hidden"></div>
 
+  <script>
+    window.AEROSENSE_API_BASE = window.AEROSENSE_API_BASE || "";
+  </script>
   <script src="/static/app.js"></script>
 </body>
 </html>

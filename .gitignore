@@ -7,3 +7,5 @@ venv/
 data/
 *.db
 .env
+frontend-dist/
+node_modules/

@@ -6,11 +6,14 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import config, database
+from app.auth import COOKIE_NAME, LoginRequest, cookie_params, operator_authenticated, passwords_match, require_operator, session_token
+from app.exporting import ExportError, export_selected_trips, parse_trip_ids
 from app.forecasting import build_fare_forecast
 from app.models import TripCreate, TripUpdate
 from app.providers.flights import AIRLINES, build_booking_url, flight_provider, list_airlines
@@ -26,6 +29,15 @@ STATIC_DIR = config.ROOT_DIR / "static"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if config.running_on_render() and not config.DATABASE_URL:
+        raise RuntimeError(
+            "Falta DATABASE_URL. En Render pega la cadena Session pooler de Supabase "
+            "(host pooler.supabase.com, puerto 5432)."
+        )
+    if config.running_on_render() and not config.ADMIN_PASSWORD:
+        raise RuntimeError(
+            "Falta ADMIN_PASSWORD. Sin esa contraseña cualquiera puede crear viajes y gastar tu cuota de SerpApi."
+        )
     database.init_db()
     scheduler.start()
     yield
@@ -34,9 +46,20 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="AeroSense",
-    version="0.4.0",
+    version="0.5.0",
     description="Monitoreo 3 veces/día (cada 8h) y predicción de tarifas con SerpApi + AviationStack.",
     lifespan=lifespan,
+)
+
+# La cookie de sesión solo viaja entre sitios si el origen está escrito tal cual, no con "*".
+_cors_allows_credentials = "*" not in config.CORS_ORIGINS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=config.CORS_ORIGINS,
+    allow_credentials=_cors_allows_credentials,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 if STATIC_DIR.is_dir():
@@ -48,13 +71,59 @@ def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+def _session_payload(request: Request) -> dict[str, bool]:
+    required = bool(config.ADMIN_PASSWORD)
+    return {"required": required, "authenticated": operator_authenticated(request)}
+
+
+def _apply_session_cookie(response: JSONResponse, request: Request) -> None:
+    response.set_cookie(
+        COOKIE_NAME,
+        session_token(config.ADMIN_PASSWORD),
+        max_age=60 * 60 * 24 * 14,
+        httponly=True,
+        path="/",
+        **cookie_params(request),
+    )
+
+
+@app.get("/api/auth/session")
+def api_auth_session(request: Request) -> dict[str, bool]:
+    return _session_payload(request)
+
+
+@app.post("/api/auth/login")
+def api_auth_login(payload: LoginRequest, request: Request) -> JSONResponse:
+    if not config.ADMIN_PASSWORD:
+        return JSONResponse({"required": False, "authenticated": True})
+    if not passwords_match(payload.password, config.ADMIN_PASSWORD):
+        raise HTTPException(status_code=401, detail="Contraseña incorrecta.")
+    response = JSONResponse({"required": True, "authenticated": True})
+    _apply_session_cookie(response, request)
+    return response
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request) -> JSONResponse:
+    response = JSONResponse(_session_payload(request) | {"authenticated": not bool(config.ADMIN_PASSWORD)})
+    params = cookie_params(request)
+    response.delete_cookie(
+        COOKIE_NAME,
+        path="/",
+        samesite=str(params["samesite"]),
+        secure=bool(params["secure"]),
+    )
+    return response
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     used = database.count_monthly_requests()
     return {
         "status": "ok",
-        "version": "0.4.0",
-        "database": str(config.DB_PATH),
+        "version": "0.5.0",
+        "database": "supabase" if config.DATABASE_URL else str(config.DB_PATH),
+        "database_backend": "supabase" if config.DATABASE_URL else "sqlite",
         "serpapi_configured": flight_provider.is_serpapi_configured(),
         "aviationstack_configured": flight_provider.is_aviationstack_configured(),
         "monthly_requests_used": used,
@@ -66,6 +135,26 @@ def health() -> dict[str, Any]:
     }
 
 
+@app.get("/api/export")
+def api_export(
+    trip_ids: str = Query(..., description="IDs de viajes separados por coma"),
+    file_format: str = Query(default="csv", alias="format"),
+) -> Response:
+    try:
+        ids = parse_trip_ids(trip_ids)
+        payload, media_type, filename = export_selected_trips(ids, file_format)
+    except ExportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.get("/api/trips")
 def api_list_trips() -> dict[str, Any]:
     trips = database.list_trips()
@@ -75,7 +164,7 @@ def api_list_trips() -> dict[str, Any]:
 
 
 @app.post("/api/trips", status_code=201)
-def api_create_trip(payload: TripCreate) -> dict[str, Any]:
+def api_create_trip(payload: TripCreate, _: None = Depends(require_operator)) -> dict[str, Any]:
     if payload.airline.lower() not in AIRLINES:
         raise HTTPException(
             status_code=400,
@@ -87,7 +176,7 @@ def api_create_trip(payload: TripCreate) -> dict[str, Any]:
 
 
 @app.patch("/api/trips/{trip_id}")
-def api_update_trip(trip_id: int, payload: TripUpdate) -> dict[str, Any]:
+def api_update_trip(trip_id: int, payload: TripUpdate, _: None = Depends(require_operator)) -> dict[str, Any]:
     existing = database.get_trip(trip_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Viaje no encontrado.")
@@ -98,7 +187,7 @@ def api_update_trip(trip_id: int, payload: TripUpdate) -> dict[str, Any]:
 
 
 @app.delete("/api/trips/{trip_id}")
-def api_delete_trip(trip_id: int) -> dict[str, Any]:
+def api_delete_trip(trip_id: int, _: None = Depends(require_operator)) -> dict[str, Any]:
     deleted = database.delete_trip(trip_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Viaje no encontrado.")
@@ -106,7 +195,7 @@ def api_delete_trip(trip_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/trips/{trip_id}/scrape")
-async def api_poll_now(trip_id: int) -> dict[str, Any]:
+async def api_poll_now(trip_id: int, _: None = Depends(require_operator)) -> dict[str, Any]:
     if not database.get_trip(trip_id):
         raise HTTPException(status_code=404, detail="Viaje no encontrado.")
     return await scheduler.run_trip_now(trip_id)

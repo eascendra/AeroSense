@@ -1,0 +1,31 @@
+# Backend de AeroSense en la capa gratuita de Render.
+# La base de datos es Supabase (no se crea Postgres en Render).
+# El frontend estático se publica aparte, en Vercel.
+services:
+  - type: web
+    name: aerosense-api
+    runtime: python
+    plan: free
+    region: ohio
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips=*
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SERPAPI_API_KEY
+        sync: false
+      - key: AVIATIONSTACK_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SERPAPI_CURRENCY
+        value: COP
+      - key: MONTHLY_REQUEST_BUDGET
+        value: "100"
+      - key: AEROSENSE_INTERVAL_MINUTES
+        value: "480"

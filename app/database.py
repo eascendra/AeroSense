@@ -1,23 +1,254 @@
-"""Base de datos local SQLite para AeroSense."""
+"""Base de datos de AeroSense: SQLite en local y Supabase Postgres si hay DATABASE_URL."""
 
 from __future__ import annotations
 
 import json
+import logging
+import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from app import config
 from app.config import DB_PATH
+
+logger = logging.getLogger("aerosense.database")
+
+_MIGRATION_PATH = config.ROOT_DIR / "supabase" / "migrations" / "20261209200000_aerosense_init.sql"
+_pool: Any = None
+_pool_lock = threading.Lock()
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def normalize_database_url(url: str) -> str:
+    """Acepta postgres:// o postgresql:// y exige SSL, que es lo que pide Supabase."""
+    cleaned = url.strip()
+    if cleaned.startswith("postgres://"):
+        cleaned = "postgresql://" + cleaned[len("postgres://") :]
+    if "sslmode=" not in cleaned:
+        cleaned += ("&" if "?" in cleaned else "?") + "sslmode=require"
+    return cleaned
+
+
+def split_sql(script: str) -> list[str]:
+    """Parte un script en sentencias, respetando bloques $$ ... $$."""
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    length = len(script)
+    dollar_tag: str | None = None
+    while i < length:
+        if dollar_tag is None and script.startswith("--", i):
+            newline = script.find("\n", i)
+            i = length if newline < 0 else newline + 1
+            continue
+        if script[i] == "$":
+            match = re.match(r"\$[A-Za-z0-9_]*\$", script[i:])
+            if match:
+                token = match.group(0)
+                if dollar_tag is None:
+                    dollar_tag = token
+                elif token == dollar_tag:
+                    dollar_tag = None
+                buf.append(token)
+                i += len(token)
+                continue
+        if script[i] == ";" and dollar_tag is None:
+            statement = "".join(buf).strip()
+            if statement:
+                statements.append(statement)
+            buf = []
+            i += 1
+            continue
+        buf.append(script[i])
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _uses_postgres(db_path: Path) -> bool:
+    """Supabase solo reemplaza la base por defecto. Las pruebas siguen en su SQLite."""
+    if not config.DATABASE_URL:
+        return False
+    try:
+        return Path(db_path).resolve() == Path(DB_PATH).resolve()
+    except OSError:
+        return Path(db_path) == Path(DB_PATH)
+
+
+def _get_pool() -> Any:
+    global _pool
+    if _pool is not None:
+        return _pool
+    with _pool_lock:
+        if _pool is None:
+            from psycopg_pool import ConnectionPool
+
+            logger.info("Abriendo pool de Supabase (máximo 3 conexiones, sin prepared statements).")
+            _pool = ConnectionPool(
+                conninfo=normalize_database_url(config.DATABASE_URL),
+                min_size=0,
+                max_size=3,
+                timeout=20,
+                max_idle=60,
+                kwargs={"prepare_threshold": None},
+                open=True,
+            )
+    return _pool
+
+
+class FlexRow(dict):
+    """Fila con acceso por nombre y por índice, igual que sqlite3.Row."""
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+class CursorResult:
+    def __init__(self, rows: list[Any], lastrowid: int | None, rowcount: int) -> None:
+        self._rows = rows
+        self._index = 0
+        self.lastrowid = lastrowid
+        self.rowcount = rowcount
+
+    def fetchone(self) -> Any:
+        if self._index >= len(self._rows):
+            return None
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    def fetchall(self) -> list[Any]:
+        rows = self._rows[self._index :]
+        self._index = len(self._rows)
+        return rows
+
+
+class PgConn:
+    """Conexión Postgres con los mismos métodos que usa el código de SQLite."""
+
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+
+    def execute(self, sql: str, params: Any = ()) -> CursorResult:
+        statement = sql.strip().rstrip(";").strip()
+        returning = False
+        if statement.upper().startswith("INSERT") and "RETURNING" not in statement.upper():
+            statement += " RETURNING id"
+            returning = True
+        statement = statement.replace("?", "%s")
+        with self.raw.cursor() as cur:
+            cur.execute(statement, params if params else None)
+            lastrowid = None
+            rows: list[Any] = []
+            if returning:
+                record = cur.fetchone()
+                if record is not None:
+                    lastrowid = int(record["id"] if isinstance(record, dict) else record[0])
+            elif cur.description:
+                columns = [col.name for col in cur.description]
+                for record in cur.fetchall():
+                    if isinstance(record, dict):
+                        rows.append(FlexRow(record))
+                    else:
+                        rows.append(FlexRow({name: value for name, value in zip(columns, record)}))
+            rowcount = cur.rowcount
+        return CursorResult(rows, lastrowid, rowcount)
+
+    def execute_raw(self, sql: str) -> None:
+        with self.raw.cursor() as cur:
+            cur.execute(sql)
+
+    def execute_many(self, sql: str, rows: list[tuple[Any, ...]]) -> None:
+        if not rows:
+            return
+        with self.raw.cursor() as cur:
+            cur.executemany(sql.replace("?", "%s"), rows)
+
+
 @contextmanager
-def get_conn(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
+def postgres_connection() -> Iterator[PgConn]:
+    if not config.DATABASE_URL:
+        raise RuntimeError("Falta DATABASE_URL para conectar con Supabase.")
+    from psycopg.rows import dict_row
+
+    pool = _get_pool()
+    with pool.connection() as raw:
+        raw.row_factory = dict_row
+        raw.prepare_threshold = None
+        yield PgConn(raw)
+
+
+def init_postgres_schema() -> None:
+    """Crea las tablas en Supabase. Se puede ejecutar varias veces."""
+    if not config.DATABASE_URL:
+        raise RuntimeError("Falta DATABASE_URL para inicializar Supabase.")
+    if not _MIGRATION_PATH.is_file():
+        raise RuntimeError(f"No está el esquema de Supabase: {_MIGRATION_PATH}")
+    script = _MIGRATION_PATH.read_text(encoding="utf-8")
+    try:
+        with get_conn() as conn:
+            for statement in split_sql(script):
+                conn.execute_raw(statement)
+    except Exception as exc:
+        raise RuntimeError(
+            "No se pudo preparar Supabase. En Render, DATABASE_URL debe ser la cadena "
+            "Session pooler (host pooler.supabase.com, puerto 5432)."
+        ) from exc
+
+
+def _seed_postgres_if_empty() -> None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT COUNT(*) FROM trips").fetchone()
+        if row and int(row[0]):
+            return
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO trips (
+                airline, origin, destination, departure_date, return_date,
+                trip_type, adults, children, infants, cabin,
+                point_of_sale, language, interval_minutes, active,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "avianca",
+                "CTG",
+                "GRU",
+                "2027-02-15",
+                "2027-07-20",
+                "round-trip",
+                1,
+                0,
+                0,
+                "eco",
+                "CO",
+                "ES",
+                480,
+                1,
+                now,
+                now,
+            ),
+        )
+
+
+@contextmanager
+def get_conn(db_path: Path = DB_PATH) -> Iterator[Any]:
+    if _uses_postgres(db_path):
+        with postgres_connection() as conn:
+            yield conn
+        return
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=15)
     conn.row_factory = sqlite3.Row
@@ -34,7 +265,11 @@ def get_conn(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
-    """Crea tablas locales y siembra el viaje piloto de Avianca si la base está vacía."""
+    """Crea tablas y siembra el viaje piloto de Avianca si la base está vacía."""
+    if _uses_postgres(db_path):
+        init_postgres_schema()
+        _seed_postgres_if_empty()
+        return
     with get_conn(db_path) as conn:
         conn.executescript(
             """
